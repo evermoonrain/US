@@ -1,0 +1,81 @@
+name: 미국 주식 스캐너
+
+# 미국장 마감(16:00 ET) 뒤 17:10 ET에 실행해, 한국 시간 다음 날 아침
+# 미국 주간시장이 열릴 때쯤 확인할 수 있게 한다.
+# 서머타임 때문에 UTC 시각이 달라져 두 시각에 깨우고 ET 17시대일 때만 진행한다.
+on:
+  schedule:
+    - cron: "10 21 * * 1-5"   # 서머타임: 17:10 EDT
+    - cron: "10 22 * * 1-5"   # 표준시: 17:10 EST
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "데이터 공급자"
+        type: choice
+        options: [massive, yfinance]
+        default: massive
+      limit:
+        description: "테스트용 종목 수 제한 (0=전 종목)"
+        type: string
+        default: "0"
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    # Massive 무료 플랜 첫 수집은 약 100분, 이후 캐시 갱신은 수 분
+    timeout-minutes: 180
+    steps:
+      - name: ET 시간 확인 (예약 실행만)
+        if: github.event_name == 'schedule'
+        run: |
+          HOUR=$(TZ=America/New_York date +%H)
+          echo "현재 ET ${HOUR}시"
+          if [ "$HOUR" != "17" ]; then
+            echo "ET 17시대가 아니어서 건너뜁니다 (서머타임 중복 방지)"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/checkout@v4
+        if: env.SKIP != '1'
+
+      - uses: actions/setup-python@v5
+        if: env.SKIP != '1'
+        with:
+          python-version: "3.12"
+
+      - name: 의존성 설치
+        if: env.SKIP != '1'
+        run: pip install -r requirements.txt
+
+      # Massive 일봉 캐시와 패턴 추적 DB를 실행 간에 이어받는다
+      - name: 캐시·추적 DB 복원
+        if: env.SKIP != '1'
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: us-data-${{ github.run_id }}
+          restore-keys: us-data-
+
+      - name: 스캔 실행
+        if: env.SKIP != '1'
+        env:
+          MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
+        run: |
+          PROVIDER="${{ inputs.provider || 'massive' }}"
+          LIMIT="${{ inputs.limit || '0' }}"
+          if [ "$LIMIT" != "0" ]; then
+            python scanner_us.py scan --provider "$PROVIDER" --limit "$LIMIT"
+          else
+            python scanner_us.py scan --provider "$PROVIDER"
+          fi
+
+      - name: 결과 보고서 업로드
+        if: always() && env.SKIP != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: us-scanner-report
+          path: |
+            output/*.xlsx
+            data/tracking.db
+          if-no-files-found: ignore
+          retention-days: 30
