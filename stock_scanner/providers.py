@@ -138,6 +138,7 @@ def fetch_massive(tickers: list[dict], cache_path: str = "data/massive_cache.jso
             time.sleep(wait)
         url = (f"https://api.massive.com/v2/aggs/grouped/locale/us/market/stocks/"
                f"{day.isoformat()}")
+        skipped = False
         for attempt in range(3):
             last_call = time.monotonic()
             r = requests.get(url, timeout=30,
@@ -145,8 +146,20 @@ def fetch_massive(tickers: list[dict], cache_path: str = "data/massive_cache.jso
             if r.status_code == 429:  # rate limit: 1분 쉬고 재시도
                 time.sleep(60)
                 continue
+            if r.status_code in (403, 404):
+                # 아직 공개되지 않은 최근 거래일(무료 플랜 지연 등)은
+                # 전체 스캔을 죽이지 말고 건너뛴다. 캐시에 빈 값으로
+                # 기록하지 않아 다음 실행에서 다시 시도한다.
+                print(f"Massive: {day.isoformat()} 데이터 미공개"
+                      f"({r.status_code}) — 건너뛰고 기존 데이터로 스캔")
+                skipped = True
+                break
             r.raise_for_status()
             break
+        if skipped:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(cache), encoding="utf-8")
+            continue
         rows = {}
         for bar in r.json().get("results", []) or []:
             code = bar.get("T")
