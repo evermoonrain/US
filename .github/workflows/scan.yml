@@ -2,7 +2,9 @@ name: 미국 주식 스캐너
 
 # 미국장 마감(16:00 ET) 뒤 17:10 ET에 실행해, 한국 시간 다음 날 아침
 # 미국 주간시장이 열릴 때쯤 확인할 수 있게 한다.
-# 서머타임 때문에 UTC 시각이 달라져 두 시각에 깨우고 ET 17시대일 때만 진행한다.
+# 서머타임 때문에 UTC 시각이 달라져 두 시각에 깨우고, GitHub 예약이 늦게
+# 시작해도 그날 스캔을 놓치지 않도록 ET 17~23시대에 진행한다.
+# 같은 날 두 번 도는 것은 완료 표시(캐시)로 막는다.
 on:
   schedule:
     - cron: "10 21 * * 1-5"   # 서머타임: 17:10 EDT
@@ -24,16 +26,35 @@ jobs:
     runs-on: ubuntu-latest
     # Massive 무료 플랜 첫 수집은 약 100분, 이후 캐시 갱신은 수 분
     timeout-minutes: 180
+    # 두 예약이 겹쳐도 한 번에 하나만 돌고, 뒤 실행은 완료 표시를 보고 건너뛴다
+    concurrency:
+      group: us-scanner
+      cancel-in-progress: false
     steps:
       - name: ET 시간 확인 (예약 실행만)
         if: github.event_name == 'schedule'
         run: |
           HOUR=$(TZ=America/New_York date +%H)
           echo "현재 ET ${HOUR}시"
-          if [ "$HOUR" != "17" ]; then
-            echo "ET 17시대가 아니어서 건너뜁니다 (서머타임 중복 방지)"
+          echo "ET_DATE=$(TZ=America/New_York date +%F)" >> "$GITHUB_ENV"
+          if [ "$HOUR" -lt 17 ] || [ "$HOUR" -gt 23 ]; then
+            echo "ET 17~23시대가 아니어서 건너뜁니다"
             echo "SKIP=1" >> "$GITHUB_ENV"
           fi
+
+      - name: 오늘 스캔 완료 표시 확인 (예약 실행만)
+        id: done_marker
+        if: github.event_name == 'schedule' && env.SKIP != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: .scan-done
+          key: us-scan-done-${{ env.ET_DATE }}
+
+      - name: 이미 스캔한 날이면 건너뜀
+        if: steps.done_marker.outputs.cache-hit == 'true'
+        run: |
+          echo "오늘(${ET_DATE}) 스캔이 이미 끝나 건너뜁니다"
+          echo "SKIP=1" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
         if: env.SKIP != '1'
@@ -68,6 +89,16 @@ jobs:
           else
             python scanner_us.py scan --provider "$PROVIDER"
           fi
+
+      - name: 오늘 스캔 완료 표시 저장 (예약 실행만)
+        if: github.event_name == 'schedule' && env.SKIP != '1'
+        run: echo "${ET_DATE}" > .scan-done
+
+      - uses: actions/cache/save@v4
+        if: github.event_name == 'schedule' && env.SKIP != '1'
+        with:
+          path: .scan-done
+          key: us-scan-done-${{ env.ET_DATE }}
 
       - name: 결과 보고서 업로드
         if: always() && env.SKIP != '1'
